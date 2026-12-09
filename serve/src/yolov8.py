@@ -402,7 +402,8 @@ class YOLOv8Model(sly.nn.inference.ObjectDetection):
                 for box, mask in zip(boxes_data, masks):
                     confidence = float(box[4])
                     cls_idx = int(box[5])
-                    mask = mask.cpu().numpy()
+                    # masks are 0/1 floats: copy them to the host as bool, 4x smaller
+                    mask = mask.bool().cpu().numpy()
                     class_name = self.general_class_names[cls_idx]
                     dtos.append(PredictionMask(class_name, mask, confidence))
         elif self.task_type == "pose estimation":
@@ -543,30 +544,33 @@ class YOLOv8Model(sly.nn.inference.ObjectDetection):
         # RGB to BGR
         images_np = [cv2.cvtColor(img, cv2.COLOR_RGB2BGR) for img in images_np]
         retina_masks = self.task_type == "instance segmentation"
-        predictions = self.model(
-            source=images_np,
-            conf=settings["conf"],
-            iou=settings["iou"],
-            half=settings["half"],
-            device=self.model.device,
-            max_det=settings["max_det"],
-            agnostic_nms=settings["agnostic_nms"],
-            retina_masks=retina_masks,
-        )
-        n = len(predictions)
-        first_benchmark = predictions[0].speed
-        # YOLOv8 returns avg time per image, so we need to multiply it by the number of images
-        benchmark = {
-            "preprocess": first_benchmark["preprocess"] * n,
-            "inference": first_benchmark["inference"] * n,
-            "postprocess": first_benchmark["postprocess"] * n,
-        }
-        with sly.nn.inference.Timer() as timer:
-            predictions = [
-                self._to_dto(prediction, settings) for prediction in predictions
-            ]
-        to_dto_time = timer.get_time()
-        benchmark["postprocess"] += to_dto_time
+        # Full-resolution masks stay on the GPU until converted to DTOs, so a whole
+        # batch of large, dense images runs out of GPU memory: segment image by image.
+        chunk_size = 1 if retina_masks else max(len(images_np), 1)
+        predictions = []
+        benchmark = {"preprocess": 0.0, "inference": 0.0, "postprocess": 0.0}
+        for i in range(0, len(images_np), chunk_size):
+            results = self.model(
+                source=images_np[i : i + chunk_size],
+                conf=settings["conf"],
+                iou=settings["iou"],
+                half=settings["half"],
+                device=self.model.device,
+                max_det=settings["max_det"],
+                agnostic_nms=settings["agnostic_nms"],
+                retina_masks=retina_masks,
+            )
+            # YOLOv8 returns avg time per image, so we need to multiply it by the number of images
+            speed = results[0].speed
+            for key in benchmark:
+                benchmark[key] += speed[key] * len(results)
+            with sly.nn.inference.Timer() as timer:
+                for result in results:
+                    predictions.append(self._to_dto(result, settings))
+                    # the predictor keeps its last results: free their GPU masks now
+                    result.masks = None
+            benchmark["postprocess"] += timer.get_time()
+            del results
         return predictions, benchmark
 
     def _load_pytorch(self, weights_path: str):
