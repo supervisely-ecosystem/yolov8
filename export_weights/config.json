@@ -17,6 +17,7 @@
   },
   "docker_image": "supervisely/yolov8:6.74.65",
   "instance_version": "6.18.3",
+  "community_agent": false,
   "main_script": "export_weights/src/main.py",
   "modal_template": "export_weights/src/modal.html",
   "modal_template_state": {
